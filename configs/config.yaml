@@ -1,0 +1,37 @@
+# 공통
+seed: 42
+img_size: 224
+classes: ["standing", "walking", "sitting", "falling"]
+
+# YOLO
+yolo_model: "yolov8n.pt"
+track_conf: 0.35
+track_iou: 0.5
+
+# 데이터 생성
+crop:
+  video_path: "data/raw_videos/input.mp4"
+  out_dir_train: "data/crops/train"
+  out_dir_val: "data/crops/val"
+  every_n_frames: 5
+  min_box_area: 8000
+  val_ratio: 0.15
+
+# DL 학습
+dl:
+  epochs: 8
+  batch_size: 32
+  lr: 0.0003
+  backbone: "resnet18"
+  out_model_path: "outputs/models/action_classifier.pt"
+
+# ML 학습
+ml:
+  out_model_path: "outputs/models/action_ml.joblib"
+  out_report_path: "outputs/models/ml_report.txt"
+
+# 데모
+demo:
+  in_video: "data/raw_videos/input.mp4"
+  out_video: "outputs/demo/demo_out.mp4"
+  use: "dl"   # "dl" 또는 "ml"
