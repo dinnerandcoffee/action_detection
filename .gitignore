@@ -1,0 +1,7 @@
+*.mp4
+*.avi
+*.mov
+*.mkv
+data/raw_videos/
+outputs/demo/
+outputs/models/

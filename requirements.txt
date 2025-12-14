@@ -9,3 +9,4 @@ joblib
 pyyaml
 tqdm
 Pillow
+yt-dlp

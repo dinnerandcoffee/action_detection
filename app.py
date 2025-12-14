@@ -9,12 +9,17 @@ import torch.nn as nn
 from torchvision import transforms, models
 import joblib
 from ultralytics import YOLO
+try:
+    from yt_dlp import YoutubeDL
+except Exception:
+    YoutubeDL = None
 
 # 프로젝트 루트는 이 파일이 있는 폴더
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 
 MODELS_DIR = os.path.join(PROJECT_ROOT, "outputs", "models")
 DEMO_DIR = os.path.join(PROJECT_ROOT, "outputs", "demo")
+os.makedirs(MODELS_DIR, exist_ok=True)
 os.makedirs(DEMO_DIR, exist_ok=True)
 
 # ----------------------------
@@ -69,6 +74,44 @@ def predict_ml(bundle, feat_model, tf, crop_bgr, device):
     pred = int(bundle["model"].predict(z)[0])
     return bundle["classes"][pred]
 
+def resolve_path(path: str) -> str:
+    path = (path or "").strip()
+    if not path:
+        return path
+    if os.path.isabs(path):
+        return path
+    candidate = os.path.join(PROJECT_ROOT, path)
+    if os.path.exists(candidate):
+        return candidate
+    return path
+
+def download_youtube(url: str, tmpdir: str) -> tuple[str, str]:
+    if YoutubeDL is None:
+        raise RuntimeError("yt-dlp가 설치되어 있지 않습니다. `pip install -r requirements.txt`를 먼저 실행하세요.")
+
+    url = (url or "").strip()
+    if not url:
+        raise ValueError("YouTube URL is empty")
+
+    ydl_opts = {
+        "outtmpl": os.path.join(tmpdir, "youtube_%(id)s.%(ext)s"),
+        "format": "best[ext=mp4][acodec!=none][vcodec!=none]/best[acodec!=none][vcodec!=none]",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+    }
+    with YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        if info is None:
+            raise RuntimeError("yt-dlp returned empty info")
+        if isinstance(info, dict) and "entries" in info and info["entries"]:
+            info = next(iter(info["entries"]))
+        path = ydl.prepare_filename(info)
+        title = (info or {}).get("title") or "youtube"
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Downloaded file not found: {path}")
+    return path, title
+
 
 # ----------------------------
 # Streamlit UI
@@ -79,6 +122,7 @@ st.title("🎥 action_detection: YOLO Tracking + 행동 분류 (DL/ML)")
 with st.sidebar:
     st.header("입력")
     local_path = st.text_input("로컬 mp4 경로(선택)", value="")
+    youtube_url = st.text_input("또는 YouTube URL(선택)", value="")
     uploaded = st.file_uploader("또는 mp4 업로드", type=["mp4", "mov", "mkv"])
 
     st.divider()
@@ -89,7 +133,8 @@ with st.sidebar:
 
     st.divider()
     st.header("분류기")
-    mode = st.selectbox("모드", ["dl", "ml"], index=0)
+    mode = st.selectbox("모드", ["tracking", "dl", "ml"], index=0)
+    allow_missing_ckpt = st.checkbox("ckpt 없으면 분류 생략(트래킹만)", value=True)
     dl_ckpt = st.text_input("DL ckpt 경로", value=os.path.join(MODELS_DIR, "action_classifier.pt"))
     ml_ckpt = st.text_input("ML ckpt 경로", value=os.path.join(MODELS_DIR, "action_ml.joblib"))
 
@@ -115,6 +160,14 @@ if run_btn:
         with open(video_path, "wb") as f:
             f.write(uploaded.read())
         st.success("업로드 비디오 준비 완료")
+    elif youtube_url.strip():
+        with st.spinner("YouTube 다운로드 중..."):
+            try:
+                video_path, title = download_youtube(youtube_url, tmpdir)
+                st.success(f"YouTube 다운로드 완료: {title}")
+            except Exception as e:
+                st.error(f"YouTube 다운로드 실패: {e}")
+                st.stop()
     elif local_path.strip():
         if not os.path.exists(local_path.strip()):
             st.error("로컬 경로가 존재하지 않습니다.")
@@ -127,7 +180,8 @@ if run_btn:
 
     # 2) 모델 로드
     with st.spinner("YOLO 로딩..."):
-        yolo = YOLO(yolo_model_name)
+        yolo_path = resolve_path(yolo_model_name)
+        yolo = YOLO(yolo_path)
 
     tf = transforms.Compose([
         transforms.ToPILImage(),
@@ -135,25 +189,63 @@ if run_btn:
         transforms.ToTensor(),
     ])
 
+    mode_effective = mode
+    dl_model = None
+    idx_to_class = None
+    bundle = None
+    feat_model = None
+
     if mode == "dl":
+        dl_ckpt = resolve_path(dl_ckpt)
         if not os.path.exists(dl_ckpt):
-            st.error(f"DL ckpt가 없습니다: {dl_ckpt}")
-            st.stop()
-        with st.spinner("DL 분류기 로딩..."):
-            dl_model, idx_to_class, img_size = load_dl(dl_ckpt)
-            dl_model = dl_model.to(device).eval()
-            tf = transforms.Compose([
-                transforms.ToPILImage(),
-                transforms.Resize((img_size, img_size)),
-                transforms.ToTensor(),
-            ])
-    else:
+            msg = f"DL ckpt가 없습니다: {dl_ckpt}"
+            if allow_missing_ckpt:
+                st.warning(msg + " — 분류를 생략하고 트래킹만 실행합니다.")
+                mode_effective = "tracking"
+            else:
+                st.error(msg)
+                st.stop()
+        else:
+            with st.spinner("DL 분류기 로딩..."):
+                try:
+                    dl_model, idx_to_class, img_size = load_dl(dl_ckpt)
+                    dl_model = dl_model.to(device).eval()
+                    tf = transforms.Compose([
+                        transforms.ToPILImage(),
+                        transforms.Resize((img_size, img_size)),
+                        transforms.ToTensor(),
+                    ])
+                except Exception as e:
+                    msg = f"DL ckpt 로딩 실패: {e}"
+                    if allow_missing_ckpt:
+                        st.warning(msg + " — 분류를 생략하고 트래킹만 실행합니다.")
+                        mode_effective = "tracking"
+                    else:
+                        st.error(msg)
+                        st.stop()
+    elif mode == "ml":
+        ml_ckpt = resolve_path(ml_ckpt)
         if not os.path.exists(ml_ckpt):
-            st.error(f"ML ckpt가 없습니다: {ml_ckpt}")
-            st.stop()
-        with st.spinner("ML 모델 로딩..."):
-            bundle = joblib.load(ml_ckpt)
-            feat_model = ResNetFeature().to(device).eval()
+            msg = f"ML ckpt가 없습니다: {ml_ckpt}"
+            if allow_missing_ckpt:
+                st.warning(msg + " — 분류를 생략하고 트래킹만 실행합니다.")
+                mode_effective = "tracking"
+            else:
+                st.error(msg)
+                st.stop()
+        else:
+            with st.spinner("ML 모델 로딩..."):
+                try:
+                    bundle = joblib.load(ml_ckpt)
+                    feat_model = ResNetFeature().to(device).eval()
+                except Exception as e:
+                    msg = f"ML ckpt 로딩 실패: {e}"
+                    if allow_missing_ckpt:
+                        st.warning(msg + " — 분류를 생략하고 트래킹만 실행합니다.")
+                        mode_effective = "tracking"
+                    else:
+                        st.error(msg)
+                        st.stop()
 
     # 3) 프레임 처리
     cap = cv2.VideoCapture(video_path)
@@ -206,10 +298,12 @@ if run_btn:
                 if b.id is not None:
                     tid = int(b.id[0].item())
 
-                if mode == "dl":
+                if mode_effective == "dl":
                     label = predict_dl(dl_model, idx_to_class, tf, crop, device)
-                else:
+                elif mode_effective == "ml":
                     label = predict_ml(bundle, feat_model, tf, crop, device)
+                else:
+                    label = "person"
 
                 if label is None:
                     continue
